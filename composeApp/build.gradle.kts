@@ -847,6 +847,11 @@ val windowsPlayerBridgeCommand = if (missingWindowsPlayerBridgeInputs.isNotEmpty
         "Dwmapi.lib",
         "Shell32.lib",
         "D3d11.lib",
+        "RuntimeObject.lib",
+        "Shcore.lib",
+        "Shlwapi.lib",
+        "Urlmon.lib",
+        "Windowscodecs.lib",
     ).joinToString(" ")
     val powershellCompileCommand = compileCommand.replace("\"", "__DQ__")
     val powershellCommand = """

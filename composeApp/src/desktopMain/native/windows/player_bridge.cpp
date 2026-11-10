@@ -7,6 +7,16 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <wrl.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <roapi.h>
+#include <windows.foundation.h>
+#include <windows.media.h>
+#include <windows.storage.streams.h>
+#include <systemmediatransportcontrolsinterop.h>
+#include <shcore.h>
+#include <shlwapi.h>
+#include <urlmon.h>
+#include <wincodec.h>
 #include <WebView2.h>
 #include <jni.h>
 
@@ -873,6 +883,301 @@ void stopWebView2Warmup() {
     }
 }
 
+// System Media Transport Controls: routes hardware media keys and the Windows media overlay
+// (volume flyout, lock screen, Bluetooth headsets) to the player, and publishes title, poster,
+// playback status, and timeline. Mirrors MPRemoteCommandCenter/MPNowPlayingInfoCenter on macOS.
+// Every call is best-effort: if SMTC is unavailable, playback is unaffected.
+// Must be created, updated, and stopped on the player's UI thread (STA).
+class SmtcSession {
+public:
+    using Dispatch = std::function<void(const char *eventType)>;
+    using PausedQuery = std::function<bool()>;
+
+    bool start(HWND window, Dispatch dispatchEvent, PausedQuery pausedQuery) {
+        using namespace ABI::Windows::Media;
+        using Microsoft::WRL::Wrappers::HStringReference;
+        if (controls || !window) return false;
+
+        ComPtr<ISystemMediaTransportControlsInterop> interop;
+        HRESULT hr = RoGetActivationFactory(
+            HStringReference(RuntimeClass_Windows_Media_SystemMediaTransportControls).Get(),
+            IID_PPV_ARGS(&interop)
+        );
+        if (FAILED(hr)) return false;
+        hr = interop->GetForWindow(window, IID_PPV_ARGS(&controls));
+        if (FAILED(hr) || !controls) {
+            controls.Reset();
+            return false;
+        }
+
+        dispatch = std::make_shared<Dispatch>(std::move(dispatchEvent));
+        isPaused = std::make_shared<PausedQuery>(std::move(pausedQuery));
+        active = std::make_shared<std::atomic_bool>(true);
+
+        controls->put_IsEnabled(true);
+        controls->put_IsPlayEnabled(true);
+        controls->put_IsPauseEnabled(true);
+        controls->put_IsNextEnabled(true);
+        controls->put_IsPreviousEnabled(true);
+        controls->put_IsStopEnabled(false);
+        controls->put_PlaybackStatus(MediaPlaybackStatus_Changing);
+
+        // ButtonPressed fires on a WinRT thread-pool thread. Captures are shared_ptrs so the
+        // handler stays valid if it races with stop(); `active` turns it into a no-op after.
+        auto activeFlag = active;
+        auto dispatchFn = dispatch;
+        auto pausedFn = isPaused;
+        auto handler = Callback<ABI::Windows::Foundation::ITypedEventHandler<
+            SystemMediaTransportControls *, SystemMediaTransportControlsButtonPressedEventArgs *>>(
+            [activeFlag, dispatchFn, pausedFn](
+                ISystemMediaTransportControls *, ISystemMediaTransportControlsButtonPressedEventArgs *args
+            ) -> HRESULT {
+                if (!args || !activeFlag->load()) return S_OK;
+                SystemMediaTransportControlsButton button;
+                if (FAILED(args->get_Button(&button))) return S_OK;
+                switch (button) {
+                    case SystemMediaTransportControlsButton_Play:
+                        if ((*pausedFn)()) (*dispatchFn)("keyboardToggle");
+                        break;
+                    case SystemMediaTransportControlsButton_Pause:
+                        if (!(*pausedFn)()) (*dispatchFn)("keyboardToggle");
+                        break;
+                    case SystemMediaTransportControlsButton_Next:
+                    case SystemMediaTransportControlsButton_FastForward:
+                        (*dispatchFn)("keyboardSeekForward");
+                        break;
+                    case SystemMediaTransportControlsButton_Previous:
+                    case SystemMediaTransportControlsButton_Rewind:
+                        (*dispatchFn)("keyboardSeekBack");
+                        break;
+                    default:
+                        break;
+                }
+                return S_OK;
+            }
+        );
+        if (handler) {
+            controls->add_ButtonPressed(handler.Get(), &buttonToken);
+        }
+
+        ComPtr<ISystemMediaTransportControlsDisplayUpdater> updater;
+        if (SUCCEEDED(controls->get_DisplayUpdater(&updater)) && updater) {
+            updater->put_Type(MediaPlaybackType_Video);
+            updater->Update();
+        }
+        return true;
+    }
+
+    void stop() {
+        if (!controls) return;
+        if (active) active->store(false);
+        if (buttonToken.value != 0) {
+            controls->remove_ButtonPressed(buttonToken);
+            buttonToken.value = 0;
+        }
+        ComPtr<ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater> updater;
+        if (SUCCEEDED(controls->get_DisplayUpdater(&updater)) && updater) {
+            updater->ClearAll();
+        }
+        controls->put_PlaybackStatus(ABI::Windows::Media::MediaPlaybackStatus_Closed);
+        controls->put_IsEnabled(false);
+        controls.Reset();
+        lastStatusKnown = false;
+        lastTimelineTick = 0;
+    }
+
+    void setMetadata(const std::wstring &title, const std::wstring &subtitle) {
+        using namespace ABI::Windows::Media;
+        using Microsoft::WRL::Wrappers::HStringReference;
+        if (!controls) return;
+        ComPtr<ISystemMediaTransportControlsDisplayUpdater> updater;
+        if (FAILED(controls->get_DisplayUpdater(&updater)) || !updater) return;
+        updater->put_Type(MediaPlaybackType_Video);
+
+        ComPtr<IVideoDisplayProperties> video;
+        if (SUCCEEDED(updater->get_VideoProperties(&video)) && video) {
+            video->put_Title(HStringReference(title.c_str(), (UINT32)title.size()).Get());
+            video->put_Subtitle(HStringReference(subtitle.c_str(), (UINT32)subtitle.size()).Get());
+        }
+        updater->Update();
+    }
+
+    // SMTC does not reliably load remote URIs for unpackaged Win32 apps, so the caller downloads
+    // the image and hands over its bytes. Empty bytes clear the thumbnail.
+    void setThumbnail(const std::vector<BYTE> &imageBytes) {
+        if (!controls) return;
+        ComPtr<ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater> updater;
+        if (FAILED(controls->get_DisplayUpdater(&updater)) || !updater) return;
+        ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStreamReference> reference;
+        if (!imageBytes.empty()) {
+            reference = createStreamReference(imageBytes);
+            if (!reference) return;
+        }
+        updater->put_Thumbnail(reference.Get());
+        updater->Update();
+    }
+
+    // Called from the player's 500 ms timer. Status is pushed on change; the timeline at most
+    // once a second, since the overlay only shows it coarsely.
+    void updatePlayback(bool paused, bool loading, double positionSeconds, double durationSeconds) {
+        using namespace ABI::Windows::Media;
+        if (!controls) return;
+        MediaPlaybackStatus status = loading ? MediaPlaybackStatus_Changing
+            : paused ? MediaPlaybackStatus_Paused : MediaPlaybackStatus_Playing;
+        if (!lastStatusKnown || status != lastStatus) {
+            controls->put_PlaybackStatus(status);
+            lastStatus = status;
+            lastStatusKnown = true;
+        }
+
+        ULONGLONG now = GetTickCount64();
+        if (durationSeconds <= 0.0 || now - lastTimelineTick < 1000) return;
+        lastTimelineTick = now;
+        updateTimeline(positionSeconds, durationSeconds);
+    }
+
+private:
+    ComPtr<ABI::Windows::Media::ISystemMediaTransportControls> controls;
+    EventRegistrationToken buttonToken = {};
+    std::shared_ptr<Dispatch> dispatch;
+    std::shared_ptr<PausedQuery> isPaused;
+    std::shared_ptr<std::atomic_bool> active;
+    ABI::Windows::Media::MediaPlaybackStatus lastStatus = ABI::Windows::Media::MediaPlaybackStatus_Closed;
+    bool lastStatusKnown = false;
+    ULONGLONG lastTimelineTick = 0;
+
+    static ABI::Windows::Foundation::TimeSpan toTimeSpan(double seconds) {
+        ABI::Windows::Foundation::TimeSpan span;
+        span.Duration = (INT64)std::llround(std::max(0.0, seconds) * 10'000'000.0);
+        return span;
+    }
+
+    void updateTimeline(double positionSeconds, double durationSeconds) {
+        using namespace ABI::Windows::Media;
+        using Microsoft::WRL::Wrappers::HStringReference;
+        ComPtr<ISystemMediaTransportControls2> controls2;
+        if (FAILED(controls.As(&controls2))) return;
+        ComPtr<IInspectable> instance;
+        if (FAILED(RoActivateInstance(
+                HStringReference(RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties).Get(),
+                &instance))) {
+            return;
+        }
+        ComPtr<ISystemMediaTransportControlsTimelineProperties> timeline;
+        if (FAILED(instance.As(&timeline))) return;
+        timeline->put_StartTime(toTimeSpan(0.0));
+        timeline->put_MinSeekTime(toTimeSpan(0.0));
+        timeline->put_EndTime(toTimeSpan(durationSeconds));
+        timeline->put_MaxSeekTime(toTimeSpan(durationSeconds));
+        timeline->put_Position(toTimeSpan(std::min(positionSeconds, durationSeconds)));
+        controls2->UpdateTimelineProperties(timeline.Get());
+    }
+
+    static ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStreamReference> createStreamReference(
+        const std::vector<BYTE> &imageBytes
+    ) {
+        using Microsoft::WRL::Wrappers::HStringReference;
+        ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStreamReference> reference;
+        ComPtr<IStream> memoryStream;
+        memoryStream.Attach(SHCreateMemStream(imageBytes.data(), (UINT)imageBytes.size()));
+        if (!memoryStream) return reference;
+        ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStream> randomAccessStream;
+        HRESULT overResult = CreateRandomAccessStreamOverStream(
+            memoryStream.Get(), BSOS_DEFAULT, IID_PPV_ARGS(&randomAccessStream));
+        if (FAILED(overResult)) {
+            return reference;
+        }
+        ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStreamReferenceStatics> statics;
+        if (FAILED(RoGetActivationFactory(
+                HStringReference(RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference).Get(),
+                IID_PPV_ARGS(&statics)))) {
+            return reference;
+        }
+        statics->CreateFromStream(randomAccessStream.Get(), &reference);
+        return reference;
+    }
+};
+
+// Downloads now-playing artwork. Blocking: call from a worker thread. Returns empty on failure
+// or if the image exceeds the size cap (posters are a few hundred KB).
+std::vector<BYTE> downloadSmtcArtwork(const std::wstring &url) {
+    constexpr size_t kMaxArtworkBytes = 8 * 1024 * 1024;
+    std::vector<BYTE> bytes;
+    ComPtr<IStream> stream;
+    HRESULT openResult = URLOpenBlockingStreamW(nullptr, url.c_str(), &stream, 0, nullptr);
+    if (FAILED(openResult) || !stream) {
+        return bytes;
+    }
+    BYTE buffer[16 * 1024];
+    for (;;) {
+        ULONG read = 0;
+        HRESULT hr = stream->Read(buffer, sizeof(buffer), &read);
+        if (read > 0) {
+            if (bytes.size() + read > kMaxArtworkBytes) return {};
+            bytes.insert(bytes.end(), buffer, buffer + read);
+        }
+        if (FAILED(hr)) return {};
+        if (hr == S_FALSE || read == 0) break;
+    }
+    return bytes;
+}
+
+// The SMTC overlay cannot decode WebP thumbnails (metahub posters are WebP), so anything that
+// is not already JPEG or PNG is re-encoded to PNG through WIC. Worker thread; COM must be
+// initialized. Returns empty if the image cannot be decoded.
+std::vector<BYTE> toSmtcCompatibleImage(const std::vector<BYTE> &bytes) {
+    bool isJpeg = bytes.size() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8;
+    bool isPng = bytes.size() > 3 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G';
+    if (isJpeg || isPng) return bytes;
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+        return {};
+    }
+    ComPtr<IWICStream> input;
+    if (FAILED(factory->CreateStream(&input)) ||
+        FAILED(input->InitializeFromMemory(const_cast<BYTE *>(bytes.data()), (DWORD)bytes.size()))) {
+        return {};
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    HRESULT decodeResult = factory->CreateDecoderFromStream(input.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(decodeResult)) return {};
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return {};
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return {};
+    }
+
+    ComPtr<IStream> output;
+    output.Attach(SHCreateMemStream(nullptr, 0));
+    if (!output) return {};
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frameEncoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(output.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frameEncoder, nullptr)) ||
+        FAILED(frameEncoder->Initialize(nullptr)) ||
+        FAILED(frameEncoder->WriteSource(converter.Get(), nullptr)) ||
+        FAILED(frameEncoder->Commit()) ||
+        FAILED(encoder->Commit())) {
+        return {};
+    }
+
+    STATSTG stat = {};
+    if (FAILED(output->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart == 0) return {};
+    std::vector<BYTE> png((size_t)stat.cbSize.QuadPart);
+    LARGE_INTEGER start = {};
+    ULONG read = 0;
+    if (FAILED(output->Seek(start, STREAM_SEEK_SET, nullptr)) ||
+        FAILED(output->Read(png.data(), (ULONG)png.size(), &read)) || read != png.size()) {
+        return {};
+    }
+    return png;
+}
+
 class WindowsMpvWebPlayer : public std::enable_shared_from_this<WindowsMpvWebPlayer> {
     struct InitializationState {
         std::mutex mutex;
@@ -1016,6 +1321,38 @@ public:
         if (shuttingDown.load()) return;
         layoutNativeSubviews();
         syncControls();
+        smtc.updatePlayback(isPaused(), isLoading(), doubleProperty("time-pos", 0.0), doubleProperty("duration", 0.0));
+    }
+
+    void setNowPlayingMetadata(const std::string &title, const std::string &subtitle, const std::string &artworkUrl) {
+        postUiTask([self = shared_from_this(), title = toWide(title), subtitle = toWide(subtitle),
+                    artworkUrl = toWide(artworkUrl)]() {
+            self->smtc.setMetadata(title, subtitle);
+            self->updateSmtcArtwork(artworkUrl);
+        });
+    }
+
+    // UI thread. Metadata is re-sent often (presence updates), so only a changed URL refetches.
+    void updateSmtcArtwork(const std::wstring &artworkUrl) {
+        if (artworkUrl == smtcArtworkUrl) return;
+        smtcArtworkUrl = artworkUrl;
+        smtc.setThumbnail({});
+        if (artworkUrl.empty()) return;
+
+        std::weak_ptr<WindowsMpvWebPlayer> weakSelf = shared_from_this();
+        std::thread([weakSelf, artworkUrl]() {
+            HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            std::vector<BYTE> bytes = downloadSmtcArtwork(artworkUrl);
+            if (!bytes.empty()) bytes = toSmtcCompatibleImage(bytes);
+            if (SUCCEEDED(comResult)) CoUninitialize();
+            if (bytes.empty()) return;
+            auto self = weakSelf.lock();
+            if (!self) return;
+            self->postUiTask([self, artworkUrl, bytes = std::move(bytes)]() {
+                // Drop the result if the title changed while the download was in flight.
+                if (self->smtcArtworkUrl == artworkUrl) self->smtc.setThumbnail(bytes);
+            });
+        }).detach();
     }
 
     void updateControlsJson(const std::string &controlsJson) {
@@ -1457,6 +1794,8 @@ private:
     ComPtr<ICoreWebView2> webView;
     EventRegistrationToken messageToken = {};
     EventRegistrationToken acceleratorToken = {};
+    SmtcSession smtc;
+    std::wstring smtcArtworkUrl;  // UI thread only
 
     std::mutex uiTaskMutex;
     std::deque<std::function<void()>> uiTasks;
@@ -1600,6 +1939,21 @@ private:
         startWebView(controlsUrl);
         startMpv(sourceUrl, headerLines, playWhenReady, initialPositionMs, decoderPriority, nvidiaRtxSuperResolutionEnabled, nvidiaRtxHdrEnabled);
         layoutNativeSubviews();
+        // SMTC binds to a top-level window; the AWT frame owns the player's host view.
+        // weak_ptr: a button press racing with dispose must not keep the player alive.
+        std::weak_ptr<WindowsMpvWebPlayer> weakSelf = shared_from_this();
+        smtc.start(
+            GetAncestor(hostHwnd, GA_ROOT),
+            [weakSelf](const char *eventType) {
+                if (auto self = weakSelf.lock()) {
+                    if (!self->shuttingDown.load()) self->sendPlayerEvent(eventType, 0.0);
+                }
+            },
+            [weakSelf]() {
+                auto self = weakSelf.lock();
+                return self ? self->isPaused() : true;
+            }
+        );
         if (!SetTimer(messageHwnd, NUVIO_TIMER_ID, 500, nullptr)) {
             throw std::runtime_error("Unable to start native player timer.");
         }
@@ -1609,6 +1963,7 @@ private:
         if (messageHwnd) {
             KillTimer(messageHwnd, NUVIO_TIMER_ID);
         }
+        smtc.stop();
         if (webView && messageToken.value != 0) {
             webView->remove_WebMessageReceived(messageToken);
             messageToken.value = 0;
@@ -3106,6 +3461,24 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleVisible(JNIEnv *, jobject, jlong handle, jboolean visible) {
     auto player = playerFromHandle(handle);
     if (player) player->setSubtitleVisible(visible == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setNowPlayingMetadata(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring title,
+    jstring subtitle,
+    jstring artworkUrl
+) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    player->setNowPlayingMetadata(
+        jstringToUtf8(env, title),
+        jstringToUtf8(env, subtitle),
+        jstringToUtf8(env, artworkUrl)
+    );
 }
 
 extern "C" JNIEXPORT void JNICALL
