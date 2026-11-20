@@ -906,7 +906,8 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
     outputs.file(windowsPlayerBridgeOutput)
     outputs.file(windowsPlayerBridgeImportLib)
     outputs.file(windowsPlayerBridgePdb)
-    onlyIf { !windowsPlayerBridgeOutput.get().asFile.exists() }
+    // Flags and link libraries are part of the build: changing them must rebuild the DLL too.
+    inputs.property("command", windowsPlayerBridgeCommand)
     commandLine(windowsPlayerBridgeCommand)
 }
 
