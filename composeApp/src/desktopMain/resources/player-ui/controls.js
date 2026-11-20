@@ -4111,15 +4111,11 @@ root.addEventListener("dblclick", event => {
 
 root.addEventListener("wheel", event => {
   if (playbackErrorText() || activeModal) return;
-  const isProgressTarget = Boolean(event.target.closest("#seek, .time-row, .time-pill, .scrub"));
-  const delta = event.deltaY !== 0 ? Math.sign(event.deltaY) * -1 : Math.sign(event.deltaX);
+  // The wheel only ever adjusts volume; seeking is on the keyboard (arrows, Shift+arrows).
+  const delta = Math.sign(event.deltaY) * -1;
   if (delta === 0) return;
   event.preventDefault();
   noteChromeActivity();
-  if (isProgressTarget || event.shiftKey) {
-    fineSeek(delta > 0, 5000);
-    return;
-  }
   sendKeyboardVolume(delta);
 }, { passive: false });
 
@@ -4497,11 +4493,11 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (command === "keyboardFineSeekForward") {
-    fineSeek(true);
+    fineSeek(true, 5000);
     return;
   }
   if (command === "keyboardFineSeekBack") {
-    fineSeek(false);
+    fineSeek(false, 5000);
     return;
   }
   showCommandToast(command);
